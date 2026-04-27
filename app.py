@@ -4,37 +4,59 @@ import numpy as np
 from PIL import Image
 
 # ページの設定
-st.set_page_config(page_title="真円度テスター", layout="centered")
+st.set_page_config(page_title="手書き円 スコアテスター", layout="centered")
 
-st.title("🔴 真円度測定アプリ")
-st.write("カメラで撮影して、どれくらい「正円」に近いか測定します。")
+st.title("🔴 手書き円 スコアテスター")
+st.write("ホワイトボードなどに描いた「黒い円」を撮影してください。")
 
-def calculate_score(contour):
-    """
-    輪郭の円形度を総合的に評価するスコアを計算
+# --- UI部：カメラ入力 ---
+img_file = st.camera_input("円を撮影")
+
+# --- 画像処理・採点ロジック部 ---
+def process_and_score(img_array):
+    # 1. OpenCV用のBGR形式に変換
+    img_bgr = cv2.cvtColor(img_array, cv2.COLOR_RGB2BGR)
     
-    Args:
-        contour: OpenCV の輪郭データ
+    # 2. 【重要】ホワイトボードから黒線を抽出する処理
+    # グレースケール化
+    gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
     
-    Returns:
-        float: 0～100のスコア
-    """
+    # 照明ムラ対策：適応的閾値処理 (Adaptive Thresholding)
+    # 局所的な周りの明るさに合わせて閾値を自動調整し、線を浮き上がらせる
+    binary = cv2.adaptiveThreshold(
+        gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, 
+        cv2.THRESH_BINARY_INV, 11, 2
+    )
+    
+    # ノイズ除去（小さな点々を消す）
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
+    binary_clean = cv2.morphologyEx(binary, cv2.MORPH_OPEN, kernel)
+    
+    # 3. 輪郭抽出
+    contours, _ = cv2.findContours(binary_clean, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    
+    if len(contours) == 0:
+        return None, None, None
+        
+    # 一番大きい輪郭（＝描かれた円）を取得
+    contour = max(contours, key=cv2.contourArea)
+    
+    # あまりに小さい輪郭は無視（ノイズ対策）
+    if cv2.contourArea(contour) < 500:
+        return None, None, None
+
+    # --- 採点計算 ---
+    # a. 円形度 (形状のガタつき)
     area = cv2.contourArea(contour)
     perimeter = cv2.arcLength(contour, True)
+    circularity = (4 * np.pi * area) / (perimeter ** 2) if perimeter > 0 else 0
     
-    # 1. 円形度によるスコア (0.0 ~ 1.0)
-    circularity = (4 * np.pi * area) / (perimeter ** 2)
-    
-    # 2. 半径のばらつきによるスコア
-    # 重心（中心）を求める
+    # b. 半径のバランス (楕円っぽさ)
     M = cv2.moments(contour)
-    if M["m00"] == 0:
-        return 0
+    if M["m00"] == 0: return None, None, None
+    cx = int(M["m10"] / M["m00"])
+    cy = int(M["m01"] / M["m00"])
     
-    cx = M["m10"] / M["m00"]  # 浮動小数点で計算精度を保つ
-    cy = M["m01"] / M["m00"]
-    
-    # 各点から中心までの距離（半径）を計算
     distances = []
     for p in contour:
         dx = p[0][0] - cx
@@ -43,66 +65,53 @@ def calculate_score(contour):
     
     dist_array = np.array(distances)
     mean_dist = np.mean(dist_array)
+    std_dev = np.std(dist_array)
     
-    if mean_dist == 0:
-        return 0
-    
-    std_dev = np.std(dist_array)  # 半径の標準偏差
-    
-    # バラつきが少ないほど高スコア (1.0 - 変動係数)
-    balance_score = max(0, 1.0 - (std_dev / mean_dist))
-    
-    # --- 総合スコアの算出 ---
-    # 円形度(60%) + バランス(40%) の配分で計算
-    # 両方とも 0～1 のスコアなので 100 を乗じて 0～100 スケールに変換
-    total_score = (circularity * 0.6 + balance_score * 0.4) * 100 * 1.1
-    
-    # 手書きの場合、1.0（完璧）はほぼ無理なので少し甘めに補正
-    final_score = min(100, total_score)
-    
-    return round(final_score, 1)
+    # バランススコア (標準偏差が小さいほど高得点)
+    balance_score = max(0, 1.0 - (std_dev / mean_dist if mean_dist > 0 else 1))
 
-# スマホのカメラを起動するコンポーネント
-img_file = st.camera_input("写真を撮る")
+    # --- 総合スコア化 (100点満点) ---
+    # 円形度(ガタつき) 70% + バランス(歪み) 30% の配分（手書きに厳しめ）
+    raw_score = (circularity * 70) + (balance_score * 30)
+    
+    # 甘め補正（手書きで100点は不可能に近いため）
+    final_score = min(100, raw_score * 1.15)
+    
+    # 結果画像（抽出した線に緑の枠を描画）
+    res_img = img_array.copy()
+    cv2.drawContours(res_img, [contour], -1, (0, 255, 0), 3)
+    # 中心点も描画
+    cv2.circle(res_img, (cx, cy), 5, (255, 0, 0), -1)
 
+    return round(final_score, 1), res_img, binary_clean
+
+# --- 結果表示部 ---
 if img_file is not None:
     # 画像の読み込み
     image = Image.open(img_file)
     img_array = np.array(image)
     
-    # 解析用の画像処理（OpenCV）
-    img_bgr = cv2.cvtColor(img_array, cv2.COLOR_RGB2BGR)
-    gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
-    blur = cv2.GaussianBlur(gray, (7, 7), 0)
+    with st.spinner('採点中...'):
+        score, result_img, binary_img = process_and_score(img_array)
     
-    # 二値化（背景と対象を分ける）
-    _, thresh = cv2.threshold(blur, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
-    
-    # 輪郭抽出
-    contours, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    
-    if len(contours) > 0:
-        # 一番大きい輪郭を取得
-        c = max(contours, key=cv2.contourArea)
+    if score is not None:
+        st.subheader(f"あなたの円スコア")
         
-        # 総合スコアを計算
-        score = calculate_score(c)
-        
-        # 画面に結果を表示
-        st.subheader("判定結果")
-        st.metric(label="真円度スコア (100に近いほど正円)", value=f"{score}")
-        
-        # 輪郭を描画して確認用に表示
-        res_img = img_array.copy()
-        cv2.drawContours(res_img, [c], -1, (0, 255, 0), 5)
-        st.image(res_img, caption="検出された輪郭")
-        
-        # スコアに応じたフィードバック
-        if score >= 85:
-            st.success("素晴らしい！ほぼ完璧な円です。")
-        elif score >= 70:
-            st.info("かなり円に近い形です。")
+        # スコアに応じた演出
+        if score >= 90:
+            st.balloons()
+            st.success(f"🏆 {score} 点 / 100 点 (Perfect!)")
+        elif score >= 75:
+            st.info(f"👍 {score} 点 / 100 点 (Good!)")
         else:
-            st.warning("円形としては少し歪みがあります。")
+            st.warning(f"🙃 {score} 点 / 100 点 (Keep trying!)")
+            
+        # 結果画像の表示
+        st.image(result_img, caption="検出された円（緑）と中心（青）", use_column_width=True)
+        
+        # (デバッグ用) 実際に抽出された白黒画像を見せる
+        with st.expander("内部で抽出された線を見る（デバッグ用）"):
+            st.image(binary_img, caption="抽出された黒線部分", use_column_width=True)
+            
     else:
-        st.error("物体をうまく検出できませんでした。背景をシンプルにして撮り直してください。")
+        st.error("黒い円が検出できませんでした。はっきりと描いて、真上から撮影してください。")
