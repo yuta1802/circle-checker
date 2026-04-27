@@ -3,115 +3,108 @@ import cv2
 import numpy as np
 from PIL import Image
 
-# ページの設定
-st.set_page_config(page_title="手書き円 スコアテスター", layout="centered")
+# ページ設定
+st.set_page_config(page_title="手書き円スコア - 完全版", layout="centered")
 
-st.title("🔴 手書き円 スコアテスター")
-st.write("ホワイトボードなどに描いた「黒い円」を撮影してください。")
+st.title("🔴 ホワイトボード円スコア")
+st.write("黒いマーカーで描いた円を、カメラで撮影してください。")
 
-# --- UI部：カメラ入力 ---
-img_file = st.camera_input("円を撮影")
-
-# --- 画像処理・採点ロジック部 ---
-def process_and_score(img_array):
-    # 1. OpenCV用のBGR形式に変換
+# --- 画像処理関数 ---
+def analyze_circle(img_array):
+    # 1. OpenCV形式へ変換 (RGB -> BGR)
     img_bgr = cv2.cvtColor(img_array, cv2.COLOR_RGB2BGR)
     
-    # 2. 【重要】ホワイトボードから黒線を抽出する処理
-    # グレースケール化
+    # 2. グレースケールと強力なノイズ除去
     gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
+    # メディアンフィルタでホワイトボードの小さな汚れやノイズを消す
+    blurred = cv2.medianBlur(gray, 7)
     
-    # 照明ムラ対策：適応的閾値処理 (Adaptive Thresholding)
-    # 局所的な周りの明るさに合わせて閾値を自動調整し、線を浮き上がらせる
+    # 3. 適応的閾値処理（照明ムラへの対策）
+    # 黒い線を抽出するために binary_inv を使用
     binary = cv2.adaptiveThreshold(
-        gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, 
-        cv2.THRESH_BINARY_INV, 11, 2
+        blurred, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, 
+        cv2.THRESH_BINARY_INV, 21, 10
     )
     
-    # ノイズ除去（小さな点々を消す）
-    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
-    binary_clean = cv2.morphologyEx(binary, cv2.MORPH_OPEN, kernel)
+    # 4. 線の途切れを結合（クロージング処理）
+    # 5x5のカーネルで線を少し太らせてから戻すことで、カスレを埋める
+    kernel = np.ones((5, 5), np.uint8)
+    binary_fixed = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, kernel)
     
-    # 3. 輪郭抽出
-    contours, _ = cv2.findContours(binary_clean, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    # 5. 輪郭抽出
+    contours, _ = cv2.findContours(binary_fixed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     
-    if len(contours) == 0:
-        return None, None, None
-        
-    # 一番大きい輪郭（＝描かれた円）を取得
-    contour = max(contours, key=cv2.contourArea)
+    if not contours:
+        return None
     
-    # あまりに小さい輪郭は無視（ノイズ対策）
-    if cv2.contourArea(contour) < 500:
-        return None, None, None
+    # 一番面積が大きいものを「描いた円」とみなす
+    target_contour = max(contours, key=cv2.contourArea)
+    
+    # あまりに小さいものは無視
+    if cv2.contourArea(target_contour) < 1000:
+        return None
 
-    # --- 採点計算 ---
-    # a. 円形度 (形状のガタつき)
-    area = cv2.contourArea(contour)
-    perimeter = cv2.arcLength(contour, True)
+    # --- 採点ロジック ---
+    # A. 形状の滑らかさ (Circularity)
+    area = cv2.contourArea(target_contour)
+    perimeter = cv2.arcLength(target_contour, True)
     circularity = (4 * np.pi * area) / (perimeter ** 2) if perimeter > 0 else 0
     
-    # b. 半径のバランス (楕円っぽさ)
-    M = cv2.moments(contour)
-    if M["m00"] == 0: return None, None, None
-    cx = int(M["m10"] / M["m00"])
-    cy = int(M["m01"] / M["m00"])
+    # B. 歪みの少なさ (中心からの距離の一定性)
+    M = cv2.moments(target_contour)
+    if M["m00"] == 0: return None
+    cx, cy = int(M["m10"] / M["m00"]), int(M["m01"] / M["m00"])
     
-    distances = []
-    for p in contour:
-        dx = p[0][0] - cx
-        dy = p[0][1] - cy
-        distances.append(np.sqrt(dx**2 + dy**2))
-    
-    dist_array = np.array(distances)
-    mean_dist = np.mean(dist_array)
-    std_dev = np.std(dist_array)
-    
-    # バランススコア (標準偏差が小さいほど高得点)
-    balance_score = max(0, 1.0 - (std_dev / mean_dist if mean_dist > 0 else 1))
+    dists = [np.sqrt((p[0][0]-cx)**2 + (p[0][1]-cy)**2) for p in target_contour]
+    mean_dist = np.mean(dists)
+    std_dev = np.std(dists)
+    balance_score = max(0, 1.0 - (std_dev / mean_dist))
 
-    # --- 総合スコア化 (100点満点) ---
-    # 円形度(ガタつき) 70% + バランス(歪み) 30% の配分（手書きに厳しめ）
-    raw_score = (circularity * 70) + (balance_score * 30)
+    # 総合得点計算 (甘め補正込)
+    total = ((circularity * 0.7) + (balance_score * 0.3)) * 115
+    final_score = min(100.0, total)
     
-    # 甘め補正（手書きで100点は不可能に近いため）
-    final_score = min(100, raw_score * 1.15)
-    
-    # 結果画像（抽出した線に緑の枠を描画）
+    # 結果画像の描画
     res_img = img_array.copy()
-    cv2.drawContours(res_img, [contour], -1, (0, 255, 0), 3)
-    # 中心点も描画
-    cv2.circle(res_img, (cx, cy), 5, (255, 0, 0), -1)
-
-    return round(final_score, 1), res_img, binary_clean
-
-# --- 結果表示部 ---
-if img_file is not None:
-    # 画像の読み込み
-    image = Image.open(img_file)
-    img_array = np.array(image)
+    cv2.drawContours(res_img, [target_contour], -1, (0, 255, 0), 5) # 緑の線
+    cv2.circle(res_img, (cx, cy), 8, (255, 0, 0), -1) # 青い中心点
     
-    with st.spinner('採点中...'):
-        score, result_img, binary_img = process_and_score(img_array)
+    return {
+        "score": round(final_score, 1),
+        "image": res_img,
+        "debug": binary_fixed,
+        "metrics": {"circularity": circularity, "balance": balance_score}
+    }
+
+# --- UIセクション ---
+img_file = st.camera_input("円を撮る")
+
+if img_file:
+    raw_img = np.array(Image.open(img_file))
+    result = analyze_circle(raw_img)
     
-    if score is not None:
-        st.subheader(f"あなたの円スコア")
+    if result:
+        st.subheader(f"スコア: {result['score']} 点")
         
-        # スコアに応じた演出
-        if score >= 90:
+        # 演出
+        if result['score'] >= 90:
             st.balloons()
-            st.success(f"🏆 {score} 点 / 100 点 (Perfect!)")
-        elif score >= 75:
-            st.info(f"👍 {score} 点 / 100 点 (Good!)")
+            st.success("完璧です！神の円です。")
+        elif result['score'] >= 70:
+            st.info("上手ですね！もう少しで完璧です。")
         else:
-            st.warning(f"🙃 {score} 点 / 100 点 (Keep trying!)")
+            st.warning("少し歪んでいるかも？もう一度挑戦！")
             
-        # 結果画像の表示
-        st.image(result_img, caption="検出された円（緑）と中心（青）", use_column_width=True)
+        st.image(result['image'], caption="解析結果")
         
-        # (デバッグ用) 実際に抽出された白黒画像を見せる
-        with st.expander("内部で抽出された線を見る（デバッグ用）"):
-            st.image(binary_img, caption="抽出された黒線部分", use_column_width=True)
-            
+        with st.expander("詳細データ（デバッグ用）"):
+            st.write(f"円形度: {result['metrics']['circularity']:.3f}")
+            st.write(f"バランス: {result['metrics']['balance']:.3f}")
+            st.image(result['debug'], caption="システムが見ている白黒画像")
     else:
-        st.error("黒い円が検出できませんでした。はっきりと描いて、真上から撮影してください。")
+        st.error("円を認識できませんでした。以下の点を確認してください：")
+        st.markdown("""
+        - **もっとはっきり描く**: 線が細すぎたり薄すぎたりしませんか？
+        - **反射を避ける**: ホワイトボードに光が反射して線が消えていませんか？
+        - **余計なものを入れない**: 周りの文字や枠が入らないようにズームしてください。
+        """)
